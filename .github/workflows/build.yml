@@ -1,0 +1,107 @@
+name: Azahar libretro ArkOS
+
+# Compile le core Azahar (3DS) pour Linux ARM64 avec une glibc ancienne (Ubuntu 20.04),
+# pour qu'il se charge sur ArkOS (glibc 2.31 ou moins).
+# Lancer a la main : onglet Actions > "Azahar libretro ArkOS" > Run workflow.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 340
+    container:
+      image: ubuntu:20.04
+      options: --user root
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      AZAHAR_VERSION: "2126.2"
+    steps:
+      - name: Outils et compilateur recent
+        shell: bash
+        run: |
+          set -eo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends software-properties-common ca-certificates curl xz-utils git pkg-config python3 python3-pip file binutils make patch unzip zip
+          add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          apt-get update
+          apt-get install -y --no-install-recommends gcc-13 g++-13
+          pip3 install --upgrade pip
+          pip3 install cmake ninja
+          update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-13 100
+          update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-13 100
+          gcc --version | head -1
+          cmake --version | head -1
+          ldd --version | head -1
+
+      - name: Bibliotheques systeme
+        shell: bash
+        run: |
+          set -eo pipefail
+          apt-get install -y --no-install-recommends libssl-dev zlib1g-dev libx11-dev libxext-dev libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev libudev-dev libasound2-dev libpulse-dev libusb-1.0-0-dev libfontconfig1-dev libdrm-dev
+
+      - name: Telecharger les sources Azahar
+        shell: bash
+        run: |
+          set -eo pipefail
+          curl -L --fail -o azahar.tar.xz "https://github.com/azahar-emu/azahar/releases/download/${AZAHAR_VERSION}/azahar-unified-source-${AZAHAR_VERSION}.tar.xz"
+          tar -xf azahar.tar.xz
+          ls
+
+      - name: Configurer
+        shell: bash
+        run: |
+          set -eo pipefail
+          cd azahar-unified-source-${AZAHAR_VERSION}
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
+            -DENABLE_LIBRETRO=ON \
+            -DENABLE_QT=OFF -DENABLE_SDL2=OFF -DENABLE_TESTS=OFF \
+            -DENABLE_ROOM=OFF -DENABLE_ROOM_STANDALONE=OFF \
+            -DENABLE_WEB_SERVICE=OFF -DENABLE_DEDICATED_ROOM=OFF \
+            -DUSE_DISCORD_PRESENCE=OFF 2>&1 | tee ../configure.log
+
+      - name: Compiler (long, 1 a 3 heures)
+        shell: bash
+        run: |
+          set -eo pipefail
+          cd azahar-unified-source-${AZAHAR_VERSION}
+          cmake --build build -j"$(nproc)" 2>&1 | tee ../build.log
+
+      - name: Trouver le core et verifier la compatibilite
+        shell: bash
+        run: |
+          set -eo pipefail
+          SO="$(find azahar-unified-source-${AZAHAR_VERSION}/build -name 'azahar_libretro*.so' | head -1)"
+          echo "Core trouve : $SO"
+          mkdir -p out
+          cp "$SO" out/azahar_libretro.so
+          file out/azahar_libretro.so
+          echo "--- glibc max requise (doit etre 2.31 ou moins) ---"
+          objdump -T out/azahar_libretro.so | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -3 | tee out/verif.txt
+          echo "--- libstdc++ requise (ne doit rien afficher) ---"
+          objdump -T out/azahar_libretro.so | grep -oE 'GLIBCXX_[0-9.]+|CXXABI_[0-9.]+' | sort -uV | tail -3 | tee -a out/verif.txt || true
+          echo "--- bibliotheques ---"
+          readelf -d out/azahar_libretro.so | grep NEEDED | tee -a out/verif.txt
+
+      - name: Envoyer le core
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: azahar_libretro_arkos
+          path: out/
+
+      - name: Envoyer les journaux (en cas d'erreur)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: journaux
+          path: |
+            configure.log
+            build.log
+          if-no-files-found: ignore
+          
